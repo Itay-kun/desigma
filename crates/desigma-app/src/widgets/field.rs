@@ -146,8 +146,11 @@ fn boxes_from_glyphs(text: &str, glyphs: &[(f32, f32, char)]) -> Vec<GraphemeBox
     let vis = super::bidi::visual_graphemes(text);
     let hidden: Vec<bool> = vis.iter().map(|(r, _)| chars[r.clone()].iter().all(|&c| super::bidi::bidi_control(c))).collect();
     let same = |c: char, glyph: char| c == glyph || unicode_bidi_mirroring::get_mirrored(c) == Some(glyph);
+    // Every pass below is linear: this runs twice a frame while a field with right-to-left text has
+    // focus, and the text may be a long pasted paragraph.
     let mut span: Vec<Option<(f32, f32)>> = vec![None; vis.len()];
     let mut next = 0;
+    let mut last = None;
     for (k, &(x, w, c)) in glyphs.iter().enumerate() {
         let right = glyphs.get(k + 1).map_or(x + w, |n| n.0.max(x));
         // A ligature's glyph carries its first char: in right-to-left text that grapheme comes after
@@ -155,14 +158,14 @@ fn boxes_from_glyphs(text: &str, glyphs: &[(f32, f32, char)]) -> Vec<GraphemeBox
         match (next..vis.len().min(next + 4)).find(|&j| !hidden[j] && same(chars[vis[j].0.start], c)) {
             Some(j) => {
                 span[j] = Some((x, right));
-                next = j + 1;
+                (next, last) = (j + 1, Some(j));
             }
             // A second glyph of the same grapheme.
-            None => match (0..next).rev().find(|&j| span[j].is_some()) {
+            None => match last {
                 Some(j) => span[j] = span[j].map(|(l, _)| (l, right)),
                 None if next < vis.len() => {
                     span[next] = Some((x, right));
-                    next += 1;
+                    (next, last) = (next + 1, Some(next));
                 }
                 None => {}
             },
@@ -170,24 +173,46 @@ fn boxes_from_glyphs(text: &str, glyphs: &[(f32, f32, char)]) -> Vec<GraphemeBox
     }
     // A grapheme without a glyph of its own (inside a ligature) shares the glyph of the grapheme
     // before it in the text: on its left in left-to-right text, on its right in right-to-left text.
-    let mut owner: Vec<Option<usize>> = (0..vis.len()).map(|j| span[j].map(|_| j)).collect();
-    for j in 0..vis.len() {
-        if owner[j].is_some() || hidden[j] {
-            continue;
+    let nearest = |order: &mut dyn Iterator<Item = usize>| {
+        let mut out = vec![None; vis.len()];
+        let mut seen = None;
+        for j in order {
+            out[j] = seen;
+            if span[j].is_some() {
+                seen = Some(j);
+            }
         }
-        let left = (0..j).rev().find(|&i| span[i].is_some());
-        let right = (j + 1..vis.len()).find(|&i| span[i].is_some());
-        owner[j] = if vis[j].1 { right.or(left) } else { left.or(right) };
+        out
+    };
+    let (on_left, on_right) = (nearest(&mut (0..vis.len())), nearest(&mut (0..vis.len()).rev()));
+    let owner: Vec<Option<usize>> = (0..vis.len())
+        .map(|j| {
+            if span[j].is_some() {
+                Some(j)
+            } else if hidden[j] {
+                None
+            } else if vis[j].1 {
+                on_right[j].or(on_left[j])
+            } else {
+                on_left[j].or(on_right[j])
+            }
+        })
+        .collect();
+    // The graphemes that share a glyph split it evenly, in screen order.
+    let mut members = vec![0usize; vis.len()];
+    for o in owner.iter().flatten() {
+        members[*o] += 1;
     }
+    let mut placed = vec![0usize; vis.len()];
     let mut out: Vec<GraphemeBox> = Vec::with_capacity(vis.len());
     let mut x = glyphs.first().map_or(0.0, |g| g.0);
     for (j, (r, rtl)) in vis.iter().enumerate() {
         let (l, rr) = match owner[j] {
             Some(o) => {
                 let (l, rr) = span[o].unwrap_or((x, x));
-                let members: Vec<usize> = (0..vis.len()).filter(|&i| owner[i] == Some(o)).collect();
-                let at = members.iter().position(|&i| i == j).unwrap_or(0) as f32;
-                let part = (rr - l) / members.len() as f32;
+                let at = placed[o] as f32;
+                placed[o] += 1;
+                let part = (rr - l) / members[o] as f32;
                 (l + part * at, l + part * (at + 1.0))
             }
             None => (x, x),
@@ -242,22 +267,23 @@ fn stop_of(boxes: &[GraphemeBox], k: usize) -> usize {
 
 /// The caret stop the field remembers for its cursor: the same char index can stand at two places
 /// where the text changes direction, so the stop the arrow keys or the pointer chose is kept, as
-/// long as the cursor and the text are those it was chosen for.
-#[derive(Clone, Default)]
+/// long as the cursor and the text are those it was chosen for. The text is kept as a hash, so
+/// reading the stop each frame copies no string.
+#[derive(Clone, Copy, Default)]
 struct CaretStop {
     index: usize,
     stop: usize,
-    text: String,
+    text: u64,
 }
 
 fn caret_stop(ui: &Ui, id: Id, boxes: &[GraphemeBox], text: &str, index: usize) -> usize {
     ui.data(|d| d.get_temp::<CaretStop>(id.with("rtl-stop")))
-        .filter(|c| c.index == index && c.text == text && c.stop <= boxes.len())
+        .filter(|c| c.index == index && c.text == egui::util::hash(text) && c.stop <= boxes.len())
         .map_or_else(|| stop_of(boxes, index), |c| c.stop)
 }
 
 fn keep_caret_stop(ui: &Ui, id: Id, text: &str, index: usize, stop: usize) {
-    ui.data_mut(|d| d.insert_temp(id.with("rtl-stop"), CaretStop { index, stop, text: text.to_string() }));
+    ui.data_mut(|d| d.insert_temp(id.with("rtl-stop"), CaretStop { index, stop, text: egui::util::hash(text) }));
 }
 
 /// The caret stop nearest to `x`, and the char index it stands for (that of the grapheme `x` falls in).
@@ -268,7 +294,8 @@ fn caret_at(boxes: &[GraphemeBox], x: f32) -> (usize, usize) {
 
 /// Left and Right move the caret one grapheme on screen, also across a change of direction, with
 /// Shift extending the selection. They are taken out of the input before the `TextEdit` sees them,
-/// which would move through the text instead.
+/// which would move through the text instead. Home, End, Up and Down stay with the `TextEdit` and
+/// stay logical: Home goes to the start of the text, which is its right end in right-to-left text.
 fn visual_arrow_keys(ui: &Ui, id: Id, text: &str, boxes: &[GraphemeBox]) {
     let base_rtl = super::bidi::base_rtl(text);
     let moves = ui.ctx().input_mut(|i| {
@@ -574,7 +601,10 @@ mod tests {
 
     /// The glyphs that advance, as (left, right), from left to right.
     fn glyph_edges(g: &Galley) -> Vec<(f32, f32)> {
-        g.rows.iter().flat_map(|r| r.row.glyphs.iter().filter(|gl| gl.advance_width > 0.0).map(move |gl| (r.pos.x + gl.pos.x, r.pos.x + gl.pos.x + gl.advance_width))).collect()
+        g.rows
+            .iter()
+            .flat_map(|r| r.row.glyphs.iter().filter(|gl| gl.advance_width > 0.0).map(move |gl| (r.pos.x + gl.pos.x, r.pos.x + gl.pos.x + gl.advance_width)))
+            .collect()
     }
 
     /// Glyphs sit on whole pixels, so their edges and advances differ by a fraction of one.
@@ -617,6 +647,52 @@ mod tests {
         assert_eq!(starts(&boxes_from_glyphs("fix", &[(0.0, 8.0, 'f'), (8.0, 6.0, 'x')])), [(0, 0.0, 4.0), (1, 4.0, 8.0), (2, 8.0, 14.0)]);
         // A grapheme drawn as two glyphs keeps both.
         assert_eq!(starts(&boxes_from_glyphs("ab", &[(0.0, 4.0, 'a'), (4.0, 2.0, 'a'), (6.0, 5.0, 'b')])), [(0, 0.0, 6.0), (1, 6.0, 11.0)]);
+    }
+
+    #[test]
+    fn ligatures_split_their_glyph_however_they_sit() {
+        let starts = |b: &[GraphemeBox]| b.iter().map(|b| (b.0.start, b.2, b.3)).collect::<Vec<_>>();
+        // Three letters in one glyph take a third each.
+        assert_eq!(starts(&boxes_from_glyphs("ffix", &[(0.0, 9.0, 'f'), (9.0, 6.0, 'x')])), [(0, 0.0, 3.0), (1, 3.0, 6.0), (2, 6.0, 9.0), (3, 9.0, 15.0)]);
+        // Two ligatures side by side each split their own glyph.
+        assert_eq!(starts(&boxes_from_glyphs("fifi", &[(0.0, 8.0, 'f'), (8.0, 8.0, 'f')])), [(0, 0.0, 4.0), (1, 4.0, 8.0), (2, 8.0, 12.0), (3, 12.0, 16.0)]);
+        // Right to left, at the left end of the line: alef shares lam's glyph on its right.
+        assert_eq!(starts(&boxes_from_glyphs("سلا", &[(0.0, 10.0, 'ل'), (10.0, 6.0, 'س')])), [(2, 0.0, 5.0), (1, 5.0, 10.0), (0, 10.0, 16.0)]);
+        // Lam-lam-heh: the glyph's lam is matched to the lam first on screen, so the other lam has
+        // no glyph on its right and shares the one on its left.
+        assert_eq!(starts(&boxes_from_glyphs("لله", &[(0.0, 12.0, 'ل')])), [(2, 0.0, 4.0), (1, 4.0, 8.0), (0, 8.0, 12.0)]);
+        // A glyph that carries the last char: the letters before it share it from the other side.
+        assert_eq!(starts(&boxes_from_glyphs("لا", &[(0.0, 10.0, 'ا')])), [(1, 0.0, 5.0), (0, 5.0, 10.0)]);
+        assert_eq!(starts(&boxes_from_glyphs("fi", &[(0.0, 8.0, 'i')])), [(0, 0.0, 4.0), (1, 4.0, 8.0)]);
+        // A bidi control between the letters of a ligature takes no room.
+        assert_eq!(starts(&boxes_from_glyphs("ل\u{200F}ا", &[(0.0, 10.0, 'ل')])), [(2, 0.0, 5.0), (1, 5.0, 5.0), (0, 5.0, 10.0)]);
+    }
+
+    #[test]
+    fn boxes_of_a_long_text_take_linear_time() {
+        // 100,000 graphemes where every other one shares a ligature glyph: the worst case for the
+        // grouping passes. Quadratic passes take minutes here; linear ones take milliseconds.
+        let text = "fi".repeat(50_000);
+        let glyphs: Vec<(f32, f32, char)> = (0..50_000).map(|k| (k as f32 * 8.0, 8.0, 'f')).collect();
+        let started = std::time::Instant::now();
+        let boxes = boxes_from_glyphs(&text, &glyphs);
+        let took = started.elapsed();
+        assert_eq!(boxes.len(), 100_000);
+        assert_eq!((boxes[1].2, boxes[1].3), (4.0, 8.0), "the i shares the f's glyph");
+        assert!(took < std::time::Duration::from_secs(2), "took {took:?}");
+    }
+
+    #[test]
+    fn a_long_pasted_hebrew_paragraph_is_measured_quickly() {
+        let ctx = super::super::bidi::test_fonts_ctx();
+        let text: String = "שלום עולם, זו פסקה ארוכה. ".chars().cycle().take(5_000).collect();
+        let g = layout(&ctx, &text);
+        let started = std::time::Instant::now();
+        let boxes = grapheme_boxes(&text, &g);
+        let took = started.elapsed();
+        eprintln!("grapheme_boxes on 5,000 chars: {took:?}");
+        assert_eq!(boxes.len(), 5_000);
+        assert!(took < std::time::Duration::from_millis(500), "took {took:?}");
     }
 
     #[test]
